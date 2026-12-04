@@ -1,0 +1,145 @@
+name: Deploy one environment
+
+# Called by deploy.yml. Deploys one azd environment's three services from an exact commit.
+# The GitHub environment named by `environment` holds that target's variables and protection
+# rules (prod requires a reviewer). See docs/ci-cd.md.
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: GitHub environment, which also selects the Azure target
+        type: string
+        required: true
+      sha:
+        description: Commit to deploy
+        type: string
+        required: true
+      runs-on:
+        description: JSON for runs-on, such as '"ubuntu-latest"' or '["self-hosted", "mosaic-prod"]'
+        type: string
+        default: '"ubuntu-latest"'
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  deploy:
+    name: ${{ inputs.environment }}
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    environment:
+      name: ${{ inputs.environment }}
+      url: ${{ steps.urls.outputs.web }}
+    timeout-minutes: 60
+    # Never cancel a deployment part-way; queue the next one behind it instead.
+    concurrency:
+      group: deploy-${{ inputs.environment }}
+      cancel-in-progress: false
+    env:
+      AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      AZURE_ENV_NAME: ${{ vars.AZURE_ENV_NAME }}
+      AZURE_LOCATION: ${{ vars.AZURE_LOCATION }}
+      AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+      MOSAIC_PYTHON_INDEX_URL: ${{ vars.MOSAIC_PYTHON_INDEX_URL || 'https://pypi.org/simple' }}
+    steps:
+      - name: Check the environment's variables
+        run: |
+          missing=0
+          for name in AZURE_CLIENT_ID AZURE_TENANT_ID AZURE_SUBSCRIPTION_ID AZURE_ENV_NAME AZURE_LOCATION AZURE_RESOURCE_GROUP; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Set the $name variable on the '${{ inputs.environment }}' GitHub environment (see docs/ci-cd.md)."
+              missing=1
+            fi
+          done
+          exit "$missing"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+
+      - name: Sign in to Azure (az CLI, OIDC)
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - uses: Azure/setup-azd@413f112a14d9b57e38ed09d704c451124cd4ff08 # v2.4.1
+
+      - name: Sign in to Azure (azd, OIDC)
+        run: >-
+          azd auth login --no-prompt
+          --client-id "$AZURE_CLIENT_ID"
+          --tenant-id "$AZURE_TENANT_ID"
+          --federated-credential-provider github
+
+      - name: Point azd at the existing deployment
+        # A fresh azd environment that names the existing resource group. azd finds each app by
+        # its azd-service-name tag there, and the registry from the endpoint set below. Nothing
+        # is provisioned, so the Entra hooks never run here.
+        run: |
+          set -euo pipefail
+          azd env new "$AZURE_ENV_NAME" --no-prompt \
+            --subscription "$AZURE_SUBSCRIPTION_ID" --location "$AZURE_LOCATION"
+          azd env set AZURE_RESOURCE_GROUP "$AZURE_RESOURCE_GROUP"
+          azd env set MOSAIC_PYTHON_INDEX_URL "$MOSAIC_PYTHON_INDEX_URL"
+          registry="${{ vars.AZURE_CONTAINER_REGISTRY_ENDPOINT }}"
+          if [ -z "$registry" ]; then
+            registry=$(az acr list --resource-group "$AZURE_RESOURCE_GROUP" --query "[0].loginServer" --output tsv)
+          fi
+          if [ -z "$registry" ]; then
+            echo "::error::No container registry found in $AZURE_RESOURCE_GROUP. Set AZURE_CONTAINER_REGISTRY_ENDPOINT on the environment."
+            exit 1
+          fi
+          azd env set AZURE_CONTAINER_REGISTRY_ENDPOINT "$registry"
+          echo "Deploying ${{ inputs.sha }} to $AZURE_RESOURCE_GROUP with registry $registry"
+
+      - name: Build and deploy the API
+        run: azd deploy api --no-prompt
+
+      - name: Build and deploy the console
+        run: azd deploy web --no-prompt
+
+      - name: Build and deploy the portal
+        run: azd deploy portal --no-prompt
+
+      - name: Find the app URLs
+        id: urls
+        run: |
+          set -euo pipefail
+          host() {
+            az webapp list --resource-group "$AZURE_RESOURCE_GROUP" \
+              --query "[?tags.\"azd-service-name\"=='$1'] | [0].defaultHostName" --output tsv
+          }
+          echo "api=https://$(host api)" >> "$GITHUB_OUTPUT"
+          echo "web=https://$(host web)" >> "$GITHUB_OUTPUT"
+          echo "portal=https://$(host portal)" >> "$GITHUB_OUTPUT"
+
+      - name: Wait for the apps to report healthy
+        # Set MOSAIC_SMOKE_TEST=false on an environment whose apps the runner can't reach, such as
+        # an internal (ILB) App Service Environment from a GitHub-hosted runner.
+        if: vars.MOSAIC_SMOKE_TEST != 'false'
+        env:
+          API_URL: ${{ steps.urls.outputs.api }}
+          WEB_URL: ${{ steps.urls.outputs.web }}
+          PORTAL_URL: ${{ steps.urls.outputs.portal }}
+        run: |
+          set -uo pipefail
+          check() {
+            for attempt in $(seq 1 30); do
+              code=$(curl --silent --output /dev/null --write-out '%{http_code}' --max-time 10 "$1" || true)
+              if [ "$code" = "200" ]; then echo "$1 is healthy"; return 0; fi
+              sleep 10
+            done
+            echo "::error::$1 did not return 200 within 5 minutes (last status: $code)."
+            return 1
+          }
+          status=0
+          check "$API_URL/readyz" || status=1
+          check "$WEB_URL/healthz" || status=1
+          check "$PORTAL_URL/healthz" || status=1
+          exit "$status"
