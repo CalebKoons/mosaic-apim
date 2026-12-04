@@ -1,0 +1,76 @@
+name: Deploy
+
+# Builds and deploys the API, console and portal images from a commit that passed CI on main:
+# first to dev, then to prod once a reviewer approves the prod environment. This updates
+# application images only; it never runs `azd provision`, the Bicep templates or the Entra
+# bootstrap. See docs/ci-cd.md for the one-time setup and why provisioning stays manual.
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Commit SHA or branch to deploy (defaults to the head of main)
+        required: false
+        default: main
+      target:
+        description: Where to deploy
+        type: choice
+        options: [dev-then-prod, dev-only]
+        default: dev-then-prod
+
+permissions:
+  contents: read
+
+jobs:
+  select:
+    name: Select the commit
+    # Only deploy commits whose CI run on main succeeded, and never from a fork's run.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.sha.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || inputs.ref }}
+          persist-credentials: false
+      - id: sha
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  dev:
+    name: Deploy to dev
+    needs: select
+    uses: ./.github/workflows/deploy-environment.yml
+    with:
+      environment: dev
+      sha: ${{ needs.select.outputs.sha }}
+      runs-on: ${{ vars.MOSAIC_DEV_RUNS_ON || '"ubuntu-latest"' }}
+    permissions:
+      contents: read
+      id-token: write
+
+  prod:
+    name: Deploy to prod
+    needs: [select, dev]
+    if: github.event_name != 'workflow_dispatch' || inputs.target == 'dev-then-prod'
+    uses: ./.github/workflows/deploy-environment.yml
+    with:
+      environment: prod
+      sha: ${{ needs.select.outputs.sha }}
+      # Prod runs in an App Service Environment. Hosted runners can deploy to it, because azd
+      # updates the apps through Azure Resource Manager, unless the registry or health endpoint
+      # is private. Then point this at a VNet-connected self-hosted runner, for example
+      # '["self-hosted", "mosaic-prod"]'.
+      runs-on: ${{ vars.MOSAIC_PROD_RUNS_ON || '"ubuntu-latest"' }}
+    permissions:
+      contents: read
+      id-token: write
