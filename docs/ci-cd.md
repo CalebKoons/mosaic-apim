@@ -1,12 +1,15 @@
-# Continuous deployment with GitHub Actions
+# Continuous deployment with Azure Pipelines
 
 [Documentation](README.md) | [MOSAIC](../README.md)
 
-[`deploy.yml`](../.github/workflows/deploy.yml) deploys new application images to two existing
-azd environments, **dev** and **prod**. When [CI](../.github/workflows/ci.yml) passes on a push to
-`main`, it builds and deploys that exact commit to dev. Then it waits for a reviewer to approve the
-`prod` GitHub environment and deploys the same commit to prod. You can also run it by hand from
-the Actions tab, for any commit or branch, to dev only or to dev then prod.
+[`.azdo/pipelines/deploy.yml`](../.azdo/pipelines/deploy.yml) is an Azure DevOps pipeline that
+deploys new application images to two existing azd environments, **dev** and **prod**. Each push
+to `main` builds and deploys that commit to dev. The prod stage then waits for an approver on the
+`mosaic-prod` Azure DevOps environment and deploys the same commit to prod. You can also run it by
+hand for any commit, with or without the prod stage.
+
+The repository's [CI](../.github/workflows/ci.yml) stays in GitHub Actions. The pipeline deploys
+what reaches `main`, so keep `main` protected so that a pull request can merge only after CI passes.
 
 - [What the pipeline does and doesn't do](#what-the-pipeline-does-and-doesnt-do)
 - [Prod in an App Service Environment](#prod-in-an-app-service-environment)
@@ -16,10 +19,11 @@ the Actions tab, for any commit or branch, to dev only or to dev then prod.
 
 ## What the pipeline does and doesn't do
 
-Each environment's job runs `azd deploy api`, `azd deploy web` and `azd deploy portal`. Each
-service is built remotely in that environment's container registry (ACR Tasks), and azd then
-points the App Service at the new image through Azure Resource Manager. Last, the job checks
-`/readyz` on the API and `/healthz` on the console and portal.
+Each stage runs `azd deploy api`, `azd deploy web` and `azd deploy portal`, each in its own
+`AzureCLI@2` step that signs in with the stage's service connection. Each service is built
+remotely in that environment's container registry (ACR Tasks), and azd then points the App
+Service at the new image through Azure Resource Manager. Last, the stage checks `/readyz` on the
+API and `/healthz` on the console and portal.
 
 The pipeline **never provisions**. It doesn't run `azd provision` or `azd up`, so it never applies
 the Bicep templates and never runs the Entra bootstrap hooks. There are three reasons for this.
@@ -33,7 +37,7 @@ the Bicep templates and never runs the Entra bootstrap hooks. There are three re
   separate from deploying code.
 
 So when a change touches `infra/`, `azure.yaml`, app settings or identity, an operator still runs
-`azd provision` for that environment, before or after the pipeline deploys the code, as
+`azd provision` for dev, before or after the pipeline deploys the code, as
 [Upgrades](upgrades.md#when-provisioning-is-required) describes. For prod, apply the equivalent
 change to its App Service Environment configuration by hand instead.
 
@@ -43,96 +47,95 @@ between registries.
 
 ## Prod in an App Service Environment
 
-A GitHub-hosted runner can usually deploy to an App Service Environment, internal (ILB) ones
+A Microsoft-hosted agent can usually deploy to an App Service Environment, internal (ILB) ones
 included. azd changes the app's container image through Azure Resource Manager, which is public,
-and doesn't need to reach the app's private Kudu (SCM) site. Two steps can still need a runner
+and doesn't need to reach the app's private Kudu (SCM) site. Two steps can still need an agent
 inside the network:
 
-| Step | Works from a hosted runner when | Otherwise |
+| Step | Works from a Microsoft-hosted agent when | Otherwise |
 | --- | --- | --- |
-| Remote image build | Prod's registry accepts the source upload and runs ACR Tasks, meaning public network access is enabled or the task runs in an ACR agent pool | Use a self-hosted runner in a VNet that can reach the registry, and an ACR Premium agent pool inside that VNet |
-| Health check | The apps' URLs are reachable from the internet (an external ASE) | Set `MOSAIC_SMOKE_TEST` to `false` on the `prod` environment, or use a self-hosted runner in the VNet |
+| Remote image build | Prod's registry accepts the source upload and runs ACR Tasks, meaning public network access is enabled or the task runs in an ACR agent pool | Use a VNet-connected agent that can reach the registry, and an ACR Premium agent pool inside that VNet |
+| Health check | The apps' URLs are reachable from the internet (an external ASE) | Set `MOSAIC_SMOKE_TEST` to `false` in `mosaic-prod`, or use a VNet-connected agent |
 
 The prod apps also have to be able to pull from prod's registry inside the ASE. That's already
 true if prod is running images today.
 
-To use a self-hosted runner for prod, [add the runner](https://docs.github.com/actions/hosting-your-own-runners/managing-self-hosted-runners/adding-self-hosted-runners)
-with a label such as `mosaic-prod`, give it the Azure CLI, curl and Git, and set the
-**repository** variable `MOSAIC_PROD_RUNS_ON` to `["self-hosted", "mosaic-prod"]`. It must be a
-repository variable, not an environment variable, because GitHub picks the runner before it
-loads the environment. `MOSAIC_DEV_RUNS_ON` works the same way for dev.
+For a VNet-connected agent, create a
+[Managed DevOps Pool](https://learn.microsoft.com/azure/devops/managed-devops-pools/overview) with
+VNet injection into a subnet that can reach the ASE and registry, or register self-hosted agents
+in a pool. The agent needs bash, curl, Git and the Azure CLI. Then change the `prodPool`
+parameter's default in `deploy.yml` to the pool, for example `name: mosaic-prod-vnet` in place
+of `vmImage: ubuntu-latest`, and allow the pipeline to use that pool.
 
 ## One-time setup
 
-You need Owner, or User Access Administrator plus Contributor, on each environment's resource
-group, and the right to create an Entra app registration (or a user-assigned managed identity).
+You need Project Administrator (or Endpoint Creator plus pipeline and environment admin rights)
+in the Azure DevOps project, Owner or User Access Administrator on each environment's resource
+group, and the right to create an Entra app registration.
 
-### 1. Create a deployment identity for each environment
+### 1. Create the service connections
 
-Use a separate identity for dev and for prod, so that a dev credential can never change prod.
-These commands use app registrations. A user-assigned managed identity works too, with
-`az identity create` and `az identity federated-credential create`.
+In **Project settings > Service connections**, create two **Azure Resource Manager** connections
+with **Workload identity federation (automatic)**:
 
-```bash
-# Repeat with ENV=prod and prod's subscription and resource group.
-ENV=dev
-SUBSCRIPTION_ID=<subscription-id>
-RESOURCE_GROUP=<resource-group>
+| Name | Scope |
+| --- | --- |
+| `mosaic-dev-azure` | Dev's subscription, resource group = dev's resource group |
+| `mosaic-prod-azure` | Prod's subscription, resource group = prod's resource group |
 
-APP_ID=$(az ad app create --display-name "mosaic-deploy-$ENV" --query appId -o tsv)
-az ad sp create --id "$APP_ID"
-
-az ad app federated-credential create --id "$APP_ID" --parameters "{
-  \"name\": \"github-$ENV\",
-  \"issuer\": \"https://token.actions.githubusercontent.com\",
-  \"subject\": \"repo:<owner>/<repo>:environment:$ENV\",
-  \"audiences\": [\"api://AzureADTokenExchange\"]
-}"
-
-az role assignment create --assignee "$APP_ID" --role Contributor \
-  --scope "/subscriptions/$SUBSCRIPTION_ID/resourceGroups/$RESOURCE_GROUP"
-echo "AZURE_CLIENT_ID=$APP_ID"
-```
-
-The subject must name the GitHub environment (`environment:dev` or `environment:prod`) exactly,
-with the repository's owner and name as GitHub shows them. Because each credential trusts only
-its own environment, prod's identity can only be used by a job that passed prod's approval.
+The names must match, because the pipeline refers to them. Automatic creation makes an app
+registration with a federated credential for each connection and gives it Contributor on the
+resource group. Leave **Grant access permission to all pipelines** off; you'll authorize the
+pipeline on first run.
 
 Contributor on the resource group covers what the pipeline does: it reads the apps and registry,
 runs ACR builds and updates the apps' container settings. It grants no data access and no role
-assignments. If prod's registry is in a different resource group, also grant
-`Contributor` on that registry.
+assignments. If prod's registry is in a different resource group, also grant the connection's
+identity `Contributor` on that registry.
 
-### 2. Create the GitHub environments
+If your account can't create app registrations, ask an Entra administrator for one per
+environment and use **Workload identity federation (manual)**. Azure DevOps then shows the
+issuer and subject to add as the app's federated credential.
 
-In the repository's **Settings > Environments**, create `dev` and `prod`. On `prod`:
+### 2. Create the environments and approvals
 
-- Under **Required reviewers**, add the people who approve production deployments.
-- Under **Deployment branches and tags**, choose **Selected branches and tags** and add `main`.
-  The pipeline deploys commits from `main`; a manual run of another branch then stops at prod.
+In **Pipelines > Environments**, create `mosaic-dev` and `mosaic-prod` with no resources. On
+both, open **Approvals and checks** and add **Exclusive lock**, so that two runs never deploy to
+the same environment at once. On `mosaic-prod`, also add:
 
-### 3. Set each environment's variables
+- **Approvals**, naming the people who approve production deployments.
+- **Branch control**, allowing only `refs/heads/main`.
 
-Set these as **environment variables** (not secrets; none of them is secret) on both `dev` and
-`prod`. Read the azd values from the operator checkout that deployed that environment, for
-example `azd env get-value AZURE_RESOURCE_GROUP -e <env-name>`.
+Add the same branch control to the `mosaic-prod-azure` service connection's **Approvals and
+checks**, so that no other pipeline or branch can use prod's credential.
+
+### 3. Create the variable groups
+
+In **Pipelines > Library**, create variable groups `mosaic-dev` and `mosaic-prod`. None of these
+values is secret. Read the azd values from the operator checkout that deployed that environment,
+for example `azd env get-value AZURE_RESOURCE_GROUP -e <env-name>`.
 
 | Variable | Value |
 | --- | --- |
-| `AZURE_CLIENT_ID` | The deployment identity's application (client) ID from step 1 |
-| `AZURE_TENANT_ID` | The Entra tenant ID |
-| `AZURE_SUBSCRIPTION_ID` | The environment's subscription |
 | `AZURE_ENV_NAME` | The azd environment name, such as `mosaic-dev` |
 | `AZURE_LOCATION` | The azd environment's region, such as `eastus2` |
+| `AZURE_SUBSCRIPTION_ID` | The environment's subscription |
 | `AZURE_RESOURCE_GROUP` | The resource group that holds the three apps and the registry |
 | `MOSAIC_PYTHON_INDEX_URL` | Optional. The Python package index for the API build; defaults to `https://pypi.org/simple`. Use the same value as the azd environment |
 | `AZURE_CONTAINER_REGISTRY_ENDPOINT` | Optional. The registry's login server; by default the pipeline uses the only registry in the resource group |
-| `MOSAIC_SMOKE_TEST` | Optional. `false` skips the health check, for apps the runner can't reach |
+| `MOSAIC_SMOKE_TEST` | Optional. `false` skips the health check, for apps the agent can't reach |
 
-Two optional **repository** variables pick the runners: `MOSAIC_DEV_RUNS_ON` and
-`MOSAIC_PROD_RUNS_ON`, each a JSON value for `runs-on`. Both default to `"ubuntu-latest"`.
+### 4. Create the pipeline
 
-### 4. Check the apps carry their azd tags
+In **Pipelines > New pipeline**, choose **GitHub (YAML)**, pick this repository (install the Azure
+Pipelines GitHub app if asked), choose **Existing Azure Pipelines YAML file** and select
+`/.azdo/pipelines/deploy.yml`. Save it without running, then rename it, for example to
+`mosaic-deploy`.
+
+On the first run, Azure DevOps asks you to permit the pipeline to use the two service
+connections, the two variable groups and the two environments. Approve each once.
+
+### 5. Check the apps carry their azd tags
 
 azd finds each app by its `azd-service-name` tag (`api`, `web` or `portal`) in the resource group.
 Apps that azd provisioned already have it. If prod's apps were recreated in the ASE by other
@@ -145,27 +148,29 @@ az resource tag --is-incremental --tags azd-service-name=api \
 
 ## Run and approve a deployment
 
-After the setup, merging to `main` deploys to dev once CI passes. The run then waits at **Deploy
-to prod**; an approver opens the run, chooses **Review deployments**, selects `prod` and approves.
-If nobody approves within 30 days, GitHub cancels the prod job.
+After the setup, each push to `main` deploys to dev. Pushes that arrive during a run are batched
+into the next one. The run then waits at **Deploy to prod**; an approver opens the run and
+chooses **Review > Approve**. An approval that nobody gives within the check's timeout (30 days
+by default) fails the stage.
 
-To deploy by hand, open **Actions > Deploy > Run workflow**, enter a commit SHA or branch, and
-choose **dev-then-prod** or **dev-only**.
+To deploy by hand, choose **Run pipeline**, pick a branch or enter a commit, and clear **Continue
+to prod after dev** for a dev-only run. Prod accepts only commits from `main`.
 
-Deployments to one environment queue behind each other and are never cancelled part-way. As in
+With the exclusive lock, runs deploy to an environment one at a time. As in
 [Upgrades](upgrades.md#choose-the-update-mechanism), the three services update one after another,
 with no slot swap and no zero-downtime guarantee.
 
-To roll back, run the workflow by hand with the earlier commit's SHA, or deploy a retained image
-with `azd deploy <service> --from-package <image-reference>` as Upgrades describes.
+To roll back, run the pipeline by hand for the earlier commit, or deploy a retained image with
+`azd deploy <service> --from-package <image-reference>` as Upgrades describes.
 
 ## Troubleshooting
 
 | Symptom | Likely cause |
 | --- | --- |
-| `AADSTS700213` or `No matching federated identity record found` | The federated credential's subject doesn't match `repo:<owner>/<repo>:environment:<env>` exactly |
-| `AuthorizationFailed` on `Microsoft.ContainerRegistry/registries/scheduleRun` | The identity has no role on the registry, which may sit in another resource group |
+| `AADSTS700213` or `No matching federated identity record found` | The service connection's federated credential doesn't match; re-verify the connection, or fix the subject on a manual connection |
+| The run waits with "needs permission to access a resource" | Permit the pipeline to use the service connection, variable group or environment |
+| `AuthorizationFailed` on `Microsoft.ContainerRegistry/registries/scheduleRun` | The connection's identity has no role on the registry, which may sit in another resource group |
 | azd can't find the `api`, `web` or `portal` resource | An app lacks its `azd-service-name` tag, or `AZURE_RESOURCE_GROUP` is wrong |
 | The remote build fails to upload or start | Prod's registry blocks public access; see [Prod in an App Service Environment](#prod-in-an-app-service-environment) |
-| The health check times out but the apps work in a browser | The runner can't reach the apps' private addresses; set `MOSAIC_SMOKE_TEST` to `false` or use a VNet runner |
-| The prod job waits forever | It is waiting for a required reviewer to approve |
+| The health check times out but the apps work in a browser | The agent can't reach the apps' private addresses; set `MOSAIC_SMOKE_TEST` to `false` or use a VNet-connected agent |
+| The prod stage is skipped | The run wasn't for `main`, or **Continue to prod after dev** was cleared |

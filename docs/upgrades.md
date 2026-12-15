@@ -44,7 +44,7 @@ follow a moving `latest` tag, or assume every commit on `main` is compatible wit
 These categories can overlap. There is no atomic three-service update, deployment-slot swap, or
 zero-downtime guarantee in this runbook. If old/new frontends and API cannot safely coexist,
 arrange a maintenance window that excludes incompatible clients and writers before proceeding.
-To run these application deploys from GitHub Actions instead, with an approval before prod, see
+To run these application deploys from Azure Pipelines instead, with an approval before prod, see
 [Continuous deployment](ci-cd.md).
 
 An azd environment selects the deployment; MOSAIC's [resource environments](environments.md)
