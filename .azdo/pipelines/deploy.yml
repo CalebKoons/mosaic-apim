@@ -1,0 +1,55 @@
+# Azure Pipelines: deploy MOSAIC to dev, then to prod after approval.
+#
+# Builds and deploys the API, console and portal images for each commit pushed to main: first to
+# dev, then to prod once an approver approves the mosaic-prod environment. This updates
+# application images only. It never runs `azd provision`, the Bicep templates or the Entra
+# bootstrap. See docs/ci-cd.md for the one-time setup and why provisioning stays manual.
+
+trigger:
+  batch: true
+  branches:
+    include: [main]
+
+pr: none
+
+parameters:
+  - name: deployProd
+    displayName: Continue to prod after dev (prod still needs approval)
+    type: boolean
+    default: true
+  # Agents for each environment. Prod runs in an App Service Environment. Microsoft-hosted agents
+  # can deploy to it, because azd updates the apps through Azure Resource Manager, unless prod's
+  # registry or health endpoint is private. Then use a VNet-connected pool, for example a
+  # Managed DevOps Pool or self-hosted agents: { name: mosaic-prod-vnet }.
+  - name: devPool
+    type: object
+    default:
+      vmImage: ubuntu-latest
+  - name: prodPool
+    type: object
+    default:
+      vmImage: ubuntu-latest
+
+stages:
+  - template: templates/deploy-environment.yml
+    parameters:
+      stageName: dev
+      displayName: Deploy to dev
+      environment: mosaic-dev
+      serviceConnection: mosaic-dev-azure
+      variableGroup: mosaic-dev
+      pool: ${{ parameters.devPool }}
+
+  - ${{ if eq(parameters.deployProd, true) }}:
+      - template: templates/deploy-environment.yml
+        parameters:
+          stageName: prod
+          displayName: Deploy to prod
+          dependsOn: dev
+          # Only commits from main go to prod. The environment's branch control check enforces
+          # the same rule on Azure DevOps' side.
+          condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+          environment: mosaic-prod
+          serviceConnection: mosaic-prod-azure
+          variableGroup: mosaic-prod
+          pool: ${{ parameters.prodPool }}

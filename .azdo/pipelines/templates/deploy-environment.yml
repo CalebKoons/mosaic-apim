@@ -1,0 +1,153 @@
+# One stage that deploys MOSAIC's three services to one existing azd environment.
+# Used by ../deploy.yml. See docs/ci-cd.md.
+
+parameters:
+  - name: stageName
+    type: string
+  - name: displayName
+    type: string
+  - name: dependsOn
+    type: object
+    default: []
+  - name: condition
+    type: string
+    default: succeeded()
+  # The Azure DevOps environment. Its approvals and checks gate this stage.
+  - name: environment
+    type: string
+  # An Azure Resource Manager service connection that uses workload identity federation.
+  - name: serviceConnection
+    type: string
+  # Library variable group with this target's settings (see docs/ci-cd.md).
+  - name: variableGroup
+    type: string
+  - name: pool
+    type: object
+
+stages:
+  - stage: ${{ parameters.stageName }}
+    displayName: ${{ parameters.displayName }}
+    dependsOn: ${{ parameters.dependsOn }}
+    condition: ${{ parameters.condition }}
+    variables:
+      - group: ${{ parameters.variableGroup }}
+    jobs:
+      - deployment: deploy
+        displayName: ${{ parameters.displayName }}
+        pool: ${{ parameters.pool }}
+        environment: ${{ parameters.environment }}
+        timeoutInMinutes: 60
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+                  fetchDepth: 1
+
+                # Every variable group value arrives as an environment variable of the same name.
+                - bash: |
+                    missing=0
+                    for name in AZURE_ENV_NAME AZURE_LOCATION AZURE_SUBSCRIPTION_ID AZURE_RESOURCE_GROUP; do
+                      if [ -z "${!name:-}" ]; then
+                        echo "##vso[task.logissue type=error]Set $name in the ${{ parameters.variableGroup }} variable group (see docs/ci-cd.md)."
+                        missing=1
+                      fi
+                    done
+                    exit "$missing"
+                  displayName: Check the variable group
+
+                - bash: |
+                    set -euo pipefail
+                    curl -fsSL https://aka.ms/install-azd.sh | bash
+                    azd version
+                    # azd uses the Azure CLI sign-in that each AzureCLI@2 step makes with the
+                    # service connection's federated credential.
+                    azd config set auth.useAzCliAuth true
+                  displayName: Install azd
+
+                - task: AzureCLI@2
+                  displayName: Point azd at the existing deployment
+                  inputs:
+                    azureSubscription: ${{ parameters.serviceConnection }}
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    # A fresh azd environment that names the existing resource group. azd finds
+                    # each app by its azd-service-name tag there, and the registry from the
+                    # endpoint set below. Nothing is provisioned, so the Entra hooks never run.
+                    inlineScript: |
+                      set -euo pipefail
+                      azd env new "$AZURE_ENV_NAME" --no-prompt \
+                        --subscription "$AZURE_SUBSCRIPTION_ID" --location "$AZURE_LOCATION"
+                      azd env set AZURE_RESOURCE_GROUP "$AZURE_RESOURCE_GROUP"
+                      azd env set MOSAIC_PYTHON_INDEX_URL "${MOSAIC_PYTHON_INDEX_URL:-https://pypi.org/simple}"
+                      registry="${AZURE_CONTAINER_REGISTRY_ENDPOINT:-}"
+                      if [ -z "$registry" ]; then
+                        registry=$(az acr list --subscription "$AZURE_SUBSCRIPTION_ID" \
+                          --resource-group "$AZURE_RESOURCE_GROUP" --query "[0].loginServer" --output tsv)
+                      fi
+                      if [ -z "$registry" ]; then
+                        echo "##vso[task.logissue type=error]No container registry found in $AZURE_RESOURCE_GROUP. Set AZURE_CONTAINER_REGISTRY_ENDPOINT in the variable group."
+                        exit 1
+                      fi
+                      azd env set AZURE_CONTAINER_REGISTRY_ENDPOINT "$registry"
+                      echo "Deploying $(Build.SourceVersion) to $AZURE_RESOURCE_GROUP with registry $registry"
+
+                # One step per service, so each signs in afresh and a long remote build can't
+                # outlive its token.
+                - task: AzureCLI@2
+                  displayName: Build and deploy the API
+                  inputs:
+                    azureSubscription: ${{ parameters.serviceConnection }}
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    keepAzSessionActive: true
+                    inlineScript: azd deploy api --no-prompt
+
+                - task: AzureCLI@2
+                  displayName: Build and deploy the console
+                  inputs:
+                    azureSubscription: ${{ parameters.serviceConnection }}
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    keepAzSessionActive: true
+                    inlineScript: azd deploy web --no-prompt
+
+                - task: AzureCLI@2
+                  displayName: Build and deploy the portal
+                  inputs:
+                    azureSubscription: ${{ parameters.serviceConnection }}
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    keepAzSessionActive: true
+                    inlineScript: azd deploy portal --no-prompt
+
+                # Set MOSAIC_SMOKE_TEST to false in the variable group when the agent can't
+                # reach the apps, such as an internal (ILB) App Service Environment from a
+                # Microsoft-hosted agent.
+                - task: AzureCLI@2
+                  displayName: Wait for the apps to report healthy
+                  condition: and(succeeded(), ne(variables['MOSAIC_SMOKE_TEST'], 'false'))
+                  inputs:
+                    azureSubscription: ${{ parameters.serviceConnection }}
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      set -uo pipefail
+                      host() {
+                        az webapp list --subscription "$AZURE_SUBSCRIPTION_ID" --resource-group "$AZURE_RESOURCE_GROUP" \
+                          --query "[?tags.\"azd-service-name\"=='$1'] | [0].defaultHostName" --output tsv
+                      }
+                      check() {
+                        for attempt in $(seq 1 30); do
+                          code=$(curl --silent --output /dev/null --write-out '%{http_code}' --max-time 10 "$1" || true)
+                          if [ "$code" = "200" ]; then echo "$1 is healthy"; return 0; fi
+                          sleep 10
+                        done
+                        echo "##vso[task.logissue type=error]$1 did not return 200 within 5 minutes (last status: $code)."
+                        return 1
+                      }
+                      status=0
+                      check "https://$(host api)/readyz" || status=1
+                      check "https://$(host web)/healthz" || status=1
+                      check "https://$(host portal)/healthz" || status=1
+                      exit "$status"
